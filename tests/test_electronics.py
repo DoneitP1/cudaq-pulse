@@ -147,6 +147,15 @@ def test_the_selector_replaces_a_deep_part_in_a_copy():
     assert bigger.cores[0].sequencer.reference is LAB_CLOCK
 
 
+def test_a_replacement_of_the_wrong_type_names_where_the_part_sits():
+    awg = FourCoreAWG()
+    with pytest.raises(pulse.InvalidTypeError, match=r"^cores\[1\]\.tones is a Tones; .*got 5$"):
+        replace(awg, lambda h: h.cores[1].tones, 5)
+    # The object given is itself the part replaced: it has no address.
+    with pytest.raises(pulse.InvalidTypeError, match="^Tones is a Tones; a swap must"):
+        replace(Tones(4), lambda t: t, 5)
+
+
 def test_a_selector_that_returns_a_list_replaces_each_part():
     awg = FourCoreAWG()
     each = replace(awg, lambda h: [c.tones for c in h.cores[:2]], Tones(8))
@@ -313,6 +322,23 @@ def test_a_line_from_hardware_outside_the_parts_is_refused():
         pulse.InvalidValueError, match="the Output of the drive line of element 0 is not"
     ):
         System(parts={}, lines=[Line(core.out, QuantumElement(0).drive)])
+
+
+def test_lines_and_wires_are_lists_not_a_single_object_or_none():
+    sequencer, tones = Sequencer(1.0), Tones(2)
+    out = Output(sequencer, DAC(2.0), tones, Memory(1024))
+    read = Input(sequencer, ADC(2.0), Discriminator(100.0), tones)
+    drive = Line(out, QuantumElement(0).drive)
+    wire = Wire(read, sequencer)
+    parts = {"out": out, "read": read}
+    with pytest.raises(pulse.InvalidTypeError, match=r"System\.lines .*give lines=\[line\]"):
+        System(parts=parts, lines=drive)
+    with pytest.raises(pulse.InvalidTypeError, match=r"System\.lines .*None"):
+        System(parts=parts, lines=None)
+    with pytest.raises(pulse.InvalidTypeError, match=r"System\.wires .*give wires=\[wire\]"):
+        System(parts=parts, lines=[drive], wires=wire)
+    # A tuple works as a list does.
+    assert System(parts=parts, lines=(drive,)).lines == (drive,)
 
 
 def test_an_element_has_one_line_of_each_kind():
@@ -641,6 +667,36 @@ def test_with_measured_merges_into_the_measured_values():
     later = system.with_measured({serdes: 260.0})
     assert later.measured == {dio: 330.0, serdes: 260.0}
     assert later.control_system.controllers[1].peer_latency_cycles == {0: 51, 2: 16}
+
+
+@pytest.mark.parametrize("bad", [[1], [], "x", 5])
+def test_measured_must_be_a_mapping_in_system_and_with_measured(bad):
+    system, _, _ = _system()
+    expected = (
+        "System.measured maps a Wire or a readout Port to its measured latency in ns, "
+        f"got {type(bad).__name__} {bad!r}"
+    )
+    with pytest.raises(pulse.InvalidTypeError) as info:
+        System(parts=system.parts, lines=system.lines, wires=system.wires, measured=bad)
+    assert str(info.value) == expected
+
+    with pytest.raises(pulse.InvalidTypeError) as info:
+        system.with_measured(bad)
+    assert str(info.value) == expected
+
+
+def test_with_measured_refuses_none_while_system_accepts_it():
+    system, _, _ = _system()
+    assert (
+        System(parts=system.parts, lines=system.lines, wires=system.wires, measured=None).measured
+        == {}
+    )
+    with pytest.raises(pulse.InvalidTypeError) as info:
+        system.with_measured(None)  # type: ignore[arg-type]
+    assert str(info.value) == (
+        "System.measured maps a Wire or a readout Port to its measured latency in ns, "
+        "got NoneType None"
+    )
 
 
 # ---- one controller, one count of tones and its own memory ---------------------
@@ -1104,6 +1160,33 @@ def test_a_wire_from_a_discriminator_no_input_uses_is_refused():
             lines=[Line(core.out, QuantumElement(0).drive)],
             wires=[Wire(spare, core.sequencer)],
         )
+
+
+@pytest.mark.parametrize("first", ["near", "far"])
+@pytest.mark.parametrize("near_reads", [True, False])
+def test_a_wire_from_a_shared_discriminator_waits_for_its_slowest_input(first, near_reads):
+    core, qa = AWGCore(), ReadoutUnit()
+    near = Input(qa.sequencer, ADC(2.0), qa.discriminator, qa.tones)
+    far = Input(qa.sequencer, ADC(2.0), qa.discriminator, qa.tones)
+    q = [QuantumElement(k) for k in range(2)]
+    inputs = {"near": near, "far": far} if first == "near" else {"far": far, "near": near}
+    lines = [
+        Line(core.out, q[0].drive),
+        Line(qa.probe, q[1].readout),
+        Line(q[1].readout, Cable(200.0), far),
+    ]
+    if near_reads:
+        probe = Output(qa.sequencer, (DAC(2.0),), qa.tones, qa.probe.memory)
+        inputs["probe"] = probe
+        lines += [Line(probe, q[0].readout), Line(q[0].readout, near)]
+    wire = Wire(qa.discriminator, core.sequencer, via=DigitalLink(40.0))
+    system = System(parts={"core": core, "qa": qa, **inputs}, lines=lines, wires=[wire])
+    # The far return takes 200 ns, the discriminator 140 ns, the link 40 ns.
+    (unit,) = (c for c in system.control_system.controllers if c.readout_lines)
+    assert unit.feedback_latency_cycles == 170
+    assert unit.peer_latency_cycles == {0: 20}
+    with pytest.raises(pulse.InvalidValueError, match="below the 380 ns its parts take"):
+        system.with_measured({wire: 300.0})
 
 
 def test_measured_keys_that_refine_nothing_are_refused():
